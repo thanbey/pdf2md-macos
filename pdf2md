@@ -167,7 +167,8 @@ ${content}" \
     yaml=$(echo "$yaml" | sed -n '/^---$/,/^---$/p')
     if [[ -n "$yaml" ]]; then
       echo "→ Prepending YAML frontmatter."
-      local tmp="${md_file}.tmp"
+      local tmp
+      tmp="$(mktemp "${md_file}.XXXXXX")"
       { echo "$yaml"; echo ""; cat "$md_file"; } > "$tmp"
       mv "$tmp" "$md_file"
     fi
