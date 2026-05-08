@@ -63,7 +63,7 @@ Edit `~/.config/pdf2md-macos/config.sh`:
 
 - Set `ANTHROPIC_API_KEY` if you want to use the `marker-claude` profile.
 - Optionally change `PDF2MD_CLAUDE_MODEL` (default: `claude-sonnet-4-6`).
-- Optionally change `PDF2MD_OUTPUT_DIR` (default: `~/Documents/pdf2md-output`).
+- Optionally change `PDF2MD_OUTPUT_DIR` (default: `~/Documents/Pipelines/pdf2md-output`).
 - Set `PDF2MD_FRONTMATTER` to `"true"` to auto-generate YAML frontmatter (see below).
 
 For `marker-ollama`, also install Ollama and pull a vision model:
@@ -92,7 +92,7 @@ pdf2md open marker-book some.pdf    # open the output folder in Finder
 Output structure:
 
 ```
-~/Documents/pdf2md-output/
+~/Documents/Pipelines/pdf2md-output/
 └── <profile-name>/
     └── <pdf-basename>/
         ├── <basename>.md

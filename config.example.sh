@@ -42,4 +42,4 @@ export PDF2MD_FRONTMATTER_MODEL="${PDF2MD_OLLAMA_MODEL:-qwen2.5vl:7b}"
 # Output
 # ---------------------------------------------------------------------------
 # Each conversion writes to: $PDF2MD_OUTPUT_DIR/<profile>/<pdf-basename>/
-export PDF2MD_OUTPUT_DIR="${HOME}/Documents/pdf2md-output"
+export PDF2MD_OUTPUT_DIR="${HOME}/Documents/Pipelines/pdf2md-output"

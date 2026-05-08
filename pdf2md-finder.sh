@@ -20,7 +20,7 @@ if [[ -f "${CONFIG_DIR}/config.sh" ]]; then
   # shellcheck disable=SC1091
   source "${CONFIG_DIR}/config.sh"
 fi
-OUTPUT_DIR="${PDF2MD_OUTPUT_DIR:-${HOME}/Documents/pdf2md-output}"
+OUTPUT_DIR="${PDF2MD_OUTPUT_DIR:-${HOME}/Documents/Pipelines/pdf2md-output}"
 
 # Build comma-separated profile list for AppleScript
 profile_list=""

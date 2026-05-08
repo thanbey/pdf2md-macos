@@ -95,7 +95,23 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 9. PATH check
+# 9. Create output directory under ~/Documents/Pipelines
+# ---------------------------------------------------------------------------
+mkdir -p "${HOME}/Documents/Pipelines/pdf2md-output"
+
+# Migrate old directory if it exists
+if [[ -d "${HOME}/Documents/pdf2md-output" ]]; then
+  mv "${HOME}/Documents/pdf2md-output"/* "${HOME}/Documents/Pipelines/pdf2md-output/" 2>/dev/null || true
+  rmdir "${HOME}/Documents/pdf2md-output" 2>/dev/null || true
+  echo "==> Migrated ~/Documents/pdf2md-output → ~/Documents/Pipelines/pdf2md-output"
+fi
+
+# Symlink README for reference
+ln -sf "${SCRIPT_DIR}/README.md" "${HOME}/Documents/Pipelines/pdf2md-output/README.md"
+echo "==> Output directory: ~/Documents/Pipelines/pdf2md-output"
+
+# ---------------------------------------------------------------------------
+# 10. PATH check
 # ---------------------------------------------------------------------------
 echo ""
 if ! echo ":${PATH}:" | grep -q ":${HOME}/bin:"; then
