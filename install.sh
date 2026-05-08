@@ -41,7 +41,17 @@ echo "==> Installing docling (isolated env)..."
 uv tool install --upgrade docling-slim
 
 # ---------------------------------------------------------------------------
-# 4. Create config + bin directories
+# 4. Check for jq (required by YAML frontmatter feature)
+# ---------------------------------------------------------------------------
+if ! command -v jq &>/dev/null; then
+  echo ""
+  echo "⚠️  jq is not installed. The YAML frontmatter feature requires it."
+  echo "    Install with: brew install jq"
+  echo ""
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Create config + bin directories
 # ---------------------------------------------------------------------------
 mkdir -p "${PROFILE_DIR}" "${BIN_DIR}"
 
