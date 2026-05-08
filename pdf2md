@@ -67,12 +67,20 @@ output_path_for() {
 
 run_marker() {
   local input="$1" out="$2"; shift 2
+  if ! command -v marker_single &>/dev/null; then
+    echo "Error: marker_single not found. Run: uv tool install marker-pdf" >&2
+    exit 1
+  fi
   mkdir -p "$out"
   marker_single "$input" --output_dir "$out" "$@"
 }
 
 run_docling() {
   local input="$1" out="$2"; shift 2
+  if ! command -v docling &>/dev/null; then
+    echo "Error: docling not found. Run: uv tool install docling-slim" >&2
+    exit 1
+  fi
   mkdir -p "$out"
   docling "$input" --output "$out" "$@"
 }
