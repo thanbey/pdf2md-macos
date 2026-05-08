@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# pdf2md-macos — wrapper around marker and docling using named profiles
+#
+# A profile is a small bash file in ~/.config/pdf2md-macos/profiles/ that sets:
+#   TOOL=marker|docling|both
+#   DESCRIPTION="..."
+#   MARKER_ARGS=(...)   # passed to `marker_single`
+#   DOCLING_ARGS=(...)  # passed to `docling`
+
+set -euo pipefail
+
+CONFIG_DIR="${HOME}/.config/pdf2md-macos"
+PROFILE_DIR="${CONFIG_DIR}/profiles"
+
+# Source user config (API keys, model defaults, output dir)
+if [[ -f "${CONFIG_DIR}/config.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "${CONFIG_DIR}/config.sh"
+fi
+
+OUTPUT_DIR="${PDF2MD_OUTPUT_DIR:-${HOME}/Documents/pdf2md-output}"
+
+# ---------------------------------------------------------------------------
+list_profiles() {
+  for f in "${PROFILE_DIR}"/*.profile; do
+    [[ -f "$f" ]] || continue
+    name="$(basename "$f" .profile)"
+    desc=$(grep -m1 '^DESCRIPTION=' "$f" | sed -E 's/^DESCRIPTION="?([^"]*)"?/\1/')
+    printf "  %-22s %s\n" "$name" "$desc"
+  done
+}
+
+usage() {
+  cat <<EOF
+pdf2md-macos — convert PDFs to markdown using Marker or Docling
+
+USAGE:
+    pdf2md <profile> <file.pdf>      Convert with named profile
+    pdf2md list                      List available profiles
+    pdf2md show <profile>            Print the raw profile file
+    pdf2md open <profile> <file.pdf> Open the output dir for that conversion
+    pdf2md help marker               Show marker_single's actual flags
+    pdf2md help docling              Show docling's actual flags
+
+PROFILES:
+$(list_profiles)
+
+OUTPUT:
+    Each conversion writes to:
+    ${OUTPUT_DIR}/<profile>/<pdf-basename>/
+EOF
+}
+
+show_profile() {
+  local profile="$1"
+  local f="${PROFILE_DIR}/${profile}.profile"
+  [[ -f "$f" ]] || { echo "No profile: $profile" >&2; exit 1; }
+  cat "$f"
+}
+
+output_path_for() {
+  local profile="$1" input="$2"
+  local base
+  base="$(basename "${input%.*}")"
+  echo "${OUTPUT_DIR}/${profile}/${base}"
+}
+
+run_marker() {
+  local input="$1" out="$2"; shift 2
+  mkdir -p "$out"
+  marker_single "$input" --output_dir "$out" "$@"
+}
+
+run_docling() {
+  local input="$1" out="$2"; shift 2
+  mkdir -p "$out"
+  docling "$input" --output "$out" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# YAML frontmatter — ask an LLM to read the markdown and generate metadata
+# ---------------------------------------------------------------------------
+FRONTMATTER_PROMPT='You are a metadata extraction assistant. Read the following markdown document (converted from a PDF) and generate YAML frontmatter for it. Choose fields that suit this specific document — for example a research paper might get title, authors, abstract, date, keywords, doi; a book chapter might get title, book_title, chapter, summary, topics; a technical manual might get title, product, version, category, summary.
+
+Always include at least: title, summary (2-3 sentences), tags (list).
+Add other fields only if they are clearly present or inferable from the content.
+
+Output ONLY the YAML block — starting with --- and ending with --- on its own line.
+No commentary, no explanation, no markdown outside the YAML fences.'
+
+add_frontmatter() {
+  local md_file="$1"
+  [[ "${PDF2MD_FRONTMATTER:-false}" == "true" ]] || return 0
+  [[ -f "$md_file" ]] || return 0
+
+  # Skip if file already has frontmatter
+  if head -1 "$md_file" | grep -q '^---$'; then
+    echo "→ Frontmatter already present, skipping."
+    return 0
+  fi
+
+  # Read first ~4000 chars to keep the prompt manageable
+  local content
+  content="$(head -c 4000 "$md_file")"
+
+  local yaml=""
+  local ollama_url="${PDF2MD_OLLAMA_URL:-http://localhost:11434}"
+  local fm_model="${PDF2MD_FRONTMATTER_MODEL:-${PDF2MD_OLLAMA_MODEL:-qwen2.5vl:7b}}"
+
+  # Try Ollama first
+  if curl -sf "${ollama_url}/api/tags" &>/dev/null; then
+    echo "→ Generating frontmatter via Ollama (${fm_model})..."
+    local payload
+    payload=$(jq -n \
+      --arg model "$fm_model" \
+      --arg prompt "${FRONTMATTER_PROMPT}
+
+DOCUMENT:
+${content}" \
+      '{model: $model, prompt: $prompt, stream: false}')
+
+    local response
+    response=$(curl -sf "${ollama_url}/api/generate" \
+      -H "Content-Type: application/json" \
+      -d "$payload" 2>/dev/null) || true
+
+    if [[ -n "$response" ]]; then
+      yaml=$(echo "$response" | jq -r '.response // empty' 2>/dev/null)
+    fi
+
+  # Fall back to Claude if Ollama isn't available
+  elif [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
+    local claude_model="${PDF2MD_CLAUDE_MODEL:-claude-sonnet-4-6}"
+    echo "→ Generating frontmatter via Claude (${claude_model})..."
+    local response
+    response=$(curl -sf "https://api.anthropic.com/v1/messages" \
+      -H "Content-Type: application/json" \
+      -H "x-api-key: ${ANTHROPIC_API_KEY}" \
+      -H "anthropic-version: 2023-06-01" \
+      -d "$(jq -n \
+        --arg model "$claude_model" \
+        --arg system "$FRONTMATTER_PROMPT" \
+        --arg content "DOCUMENT:
+${content}" \
+        '{model: $model, max_tokens: 1024, system: $system,
+          messages: [{role: "user", content: $content}]}')" 2>/dev/null) || true
+
+    if [[ -n "$response" ]]; then
+      yaml=$(echo "$response" | jq -r '.content[0].text // empty' 2>/dev/null)
+    fi
+  else
+    echo "→ Skipping frontmatter (no Ollama or Claude API available)."
+    return 0
+  fi
+
+  # Validate we got something that looks like YAML frontmatter
+  if [[ -n "$yaml" ]] && echo "$yaml" | grep -q '^---'; then
+    # Strip everything outside the --- fences
+    yaml=$(echo "$yaml" | sed -n '/^---$/,/^---$/p')
+    if [[ -n "$yaml" ]]; then
+      echo "→ Prepending YAML frontmatter."
+      local tmp="${md_file}.tmp"
+      { echo "$yaml"; echo ""; cat "$md_file"; } > "$tmp"
+      mv "$tmp" "$md_file"
+    fi
+  else
+    echo "→ Warning: LLM did not return valid frontmatter, skipping."
+  fi
+}
+
+# Find .md files in an output directory and add frontmatter to each
+add_frontmatter_to_output() {
+  local out_dir="$1"
+  for md in "$out_dir"/*.md "$out_dir"/**/*.md; do
+    [[ -f "$md" ]] || continue
+    add_frontmatter "$md"
+  done
+}
+
+# ---------------------------------------------------------------------------
+run_profile() {
+  local profile="$1" input="$2"
+  local f="${PROFILE_DIR}/${profile}.profile"
+
+  [[ -f "$f"     ]] || { echo "No profile: $profile" >&2; echo "Run: pdf2md list" >&2; exit 1; }
+  [[ -f "$input" ]] || { echo "File not found: $input" >&2; exit 1; }
+
+  local out; out="$(output_path_for "$profile" "$input")"
+  mkdir -p "$out"
+
+  # Defaults — profile may override
+  local TOOL="" DESCRIPTION=""
+  local MARKER_ARGS=() DOCLING_ARGS=()
+  # shellcheck disable=SC1090
+  source "$f"
+
+  echo "→ Profile : $profile  ($DESCRIPTION)"
+  echo "→ Input   : $input"
+  echo "→ Output  : $out"
+  echo "→ Tool    : $TOOL"
+  echo ""
+
+  case "$TOOL" in
+    marker)
+      run_marker "$input" "$out" "${MARKER_ARGS[@]}"
+      ;;
+    docling)
+      run_docling "$input" "$out" "${DOCLING_ARGS[@]}"
+      ;;
+    both)
+      echo "==> Running Marker..."
+      run_marker  "$input" "${out}/marker"  "${MARKER_ARGS[@]}"
+      echo ""
+      echo "==> Running Docling..."
+      run_docling "$input" "${out}/docling" "${DOCLING_ARGS[@]}"
+      ;;
+    *)
+      echo "Profile $profile has unknown TOOL='$TOOL' (must be marker|docling|both)" >&2
+      exit 1 ;;
+  esac
+
+  # Post-process: add YAML frontmatter via LLM
+  add_frontmatter_to_output "$out"
+
+  echo ""
+  echo "✅ Done. Output: $out"
+}
+
+# ---------------------------------------------------------------------------
+case "${1:-}" in
+  ""|-h|--help)
+    usage ;;
+  help)
+    case "${2:-}" in
+      marker)  marker_single --help ;;
+      docling) docling --help       ;;
+      *)       usage                ;;
+    esac ;;
+  list)
+    list_profiles ;;
+  show)
+    show_profile "${2:?profile name required}" ;;
+  open)
+    out="$(output_path_for "${2:?profile required}" "${3:?pdf required}")"
+    open "$out" ;;
+  *)
+    run_profile "$1" "${2:?pdf file required}" ;;
+esac
