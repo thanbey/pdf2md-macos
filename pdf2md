@@ -179,9 +179,9 @@ ${content}" \
 # Find .md files in an output directory and add frontmatter to each
 add_frontmatter_to_output() {
   local out_dir="$1"
-  for md in "$out_dir"/*.md "$out_dir"/**/*.md; do
-    [[ -f "$md" ]] || continue
+  while IFS= read -r -d '' md; do
     add_frontmatter "$md"
+  done < <(find "$out_dir" -name '*.md' -print0)
   done
 }
 
