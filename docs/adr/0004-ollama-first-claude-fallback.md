@@ -1,7 +1,7 @@
 # ADR-0004: Prefer Ollama over Claude API for frontmatter generation
 
 **Date:** 2026-05-08
-**Status:** Accepted
+**Status:** Superseded by [ADR-0010](0010-omlx-over-ollama.md) (2026-05-09)
 
 ## Context
 

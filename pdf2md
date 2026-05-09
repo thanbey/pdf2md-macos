@@ -1,46 +1,78 @@
 #!/usr/bin/env bash
-# pdf2md-macos — wrapper around marker and docling using named profiles
+# pdf2md-macos — convert PDFs to markdown across a 5-tier escalation:
+#   fast → auto → quality → hybrid → best
 #
 # A profile is a small bash file in ~/.config/pdf2md-macos/profiles/ that sets:
-#   TOOL=marker|docling|both
+#   TOOL=marker|docling|both|pymupdf|router|olmocr|hybrid
 #   DESCRIPTION="..."
-#   MARKER_ARGS=(...)   # passed to `marker_single`
-#   DOCLING_ARGS=(...)  # passed to `docling`
+#   MARKER_ARGS=(...)        # passed to `marker_single`
+#   DOCLING_ARGS=(...)       # passed to `docling`
+#   PYMUPDF_ARGS=(...)       # reserved (currently unused by pymupdf_convert.py)
+#   OLMOCR_ARGS=(...)        # passed to `olmocr` (workspace + --pdfs added by us)
+#   OLMOCR_EXTRA_ARGS=(...)  # appended after OLMOCR_ARGS, for ad-hoc tweaks
+#
+# Profile files whose basename starts with `_` are internal (used by the
+# `auto` router) and hidden from `pdf2md list`.
 
 set -euo pipefail
 
 CONFIG_DIR="${HOME}/.config/pdf2md-macos"
 PROFILE_DIR="${CONFIG_DIR}/profiles"
+HELPERS_DIR="${PDF2MD_HELPERS_DIR:-${HOME}/.local/share/pdf2md-macos/helpers}"
 
-# Source user config (API keys, model defaults, output dir)
+# Source user config (API keys, model defaults, output dir, thresholds)
 if [[ -f "${CONFIG_DIR}/config.sh" ]]; then
   # shellcheck disable=SC1091
   source "${CONFIG_DIR}/config.sh"
 fi
 
-OUTPUT_DIR="${PDF2MD_OUTPUT_DIR:-${HOME}/Documents/pdf2md-output}"
+# If the user enabled oMLX's auth.api_key (via the menubar app), the /v1
+# endpoints require Bearer auth. Auto-load it from ~/.omlx/settings.json
+# so olmocr (--api_key) and the frontmatter helper (PDF2MD_OLMOCR_API_KEY)
+# can use it without the user having to duplicate it in config.sh.
+if [[ -z "${PDF2MD_OLMOCR_API_KEY:-}" ]] && [[ -f "${HOME}/.omlx/settings.json" ]] && command -v jq &>/dev/null; then
+  _maybe_key=$(jq -r '.auth.api_key // empty' "${HOME}/.omlx/settings.json" 2>/dev/null || true)
+  if [[ -n "$_maybe_key" ]]; then
+    export PDF2MD_OLMOCR_API_KEY="$_maybe_key"
+  fi
+  unset _maybe_key
+fi
 
+OUTPUT_DIR="${PDF2MD_OUTPUT_DIR:-${HOME}/Documents/Pipelines/pdf2md-output}"
+
+# ---------------------------------------------------------------------------
+# Profile listing — hides internal profiles whose name starts with `_`.
 # ---------------------------------------------------------------------------
 list_profiles() {
   for f in "${PROFILE_DIR}"/*.profile; do
     [[ -f "$f" ]] || continue
     name="$(basename "$f" .profile)"
+    [[ "$name" == _* ]] && continue
     desc=$(grep -m1 '^DESCRIPTION=' "$f" | sed -E 's/^DESCRIPTION="?([^"]*)"?/\1/')
-    printf "  %-22s %s\n" "$name" "$desc"
+    printf "  %-12s %s\n" "$name" "$desc"
   done
 }
 
 usage() {
   cat <<EOF
-pdf2md-macos — convert PDFs to markdown using Marker or Docling
+pdf2md-macos — convert PDFs to markdown across a 5-tier escalation
 
 USAGE:
     pdf2md <profile> <file.pdf>      Convert with named profile
-    pdf2md list                      List available profiles
+    pdf2md list                      List user-facing profiles
     pdf2md show <profile>            Print the raw profile file
     pdf2md open <profile> <file.pdf> Open the output dir for that conversion
     pdf2md help marker               Show marker_single's actual flags
     pdf2md help docling              Show docling's actual flags
+    pdf2md help olmocr               Show olmocr's actual flags
+    pdf2md help pymupdf              Show the pymupdf helper
+
+ESCALATION:
+    pdf2md auto some.pdf             # default — handles ~80% of cases
+    pdf2md quality some.pdf          # rough output? olmOCR-2 on the whole doc
+    pdf2md hybrid some.pdf           # still rough? Claude rescues flagged pages
+    pdf2md best some.pdf             # critical doc — Claude on every page
+    pdf2md fast some.pdf             # known-clean native PDF, no ML
 
 PROFILES:
 $(list_profiles)
@@ -65,6 +97,9 @@ output_path_for() {
   echo "${OUTPUT_DIR}/${profile}/${base}"
 }
 
+# ---------------------------------------------------------------------------
+# Engine runners
+# ---------------------------------------------------------------------------
 run_marker() {
   local input="$1" out="$2"; shift 2
   if ! command -v marker_single &>/dev/null; then
@@ -85,107 +120,273 @@ run_docling() {
   docling "$input" --output "$out" "$@"
 }
 
+run_pymupdf() {
+  local input="$1" out="$2"
+  local script="${HELPERS_DIR}/pymupdf_convert.py"
+  if [[ ! -f "$script" ]]; then
+    echo "Error: helper not found at $script" >&2
+    echo "Re-run install.sh to install helpers." >&2
+    exit 1
+  fi
+  if ! command -v uv &>/dev/null; then
+    echo "Error: uv not found. The fast profile uses uv to run a PEP 723 script." >&2
+    exit 1
+  fi
+  mkdir -p "$out"
+  uv run --script "$script" "$input" "$out"
+}
+
+run_olmocr() {
+  local input="$1" out="$2"; shift 2
+  if ! command -v olmocr &>/dev/null; then
+    echo "Error: olmocr not found. Run: uv tool install olmocr" >&2
+    exit 1
+  fi
+
+  # Per-document workspace inside the output directory.
+  local workspace="$out/${OLMOCR_WORKSPACE_DIR:-_olmocr_workspace}"
+  mkdir -p "$workspace"
+
+  # olmocr accepts --pdfs as a glob, an s3 path, or a file listing paths.
+  # Use a file listing so paths with spaces work reliably.
+  local pdf_list="$workspace/_input_list.txt"
+  echo "$input" > "$pdf_list"
+
+  # workspace is positional and must come BEFORE the flags.
+  olmocr "$workspace" --pdfs "$pdf_list" "$@"
+
+  # Collect per-page markdown into the visible output dir.
+  find "$workspace" -name '*.md' -exec cp {} "$out/" \; 2>/dev/null || true
+}
+
 # ---------------------------------------------------------------------------
-# YAML frontmatter — ask an LLM to read the markdown and generate metadata
+# Router (TOOL=router) — analyze the PDF and re-dispatch to an internal profile
 # ---------------------------------------------------------------------------
-FRONTMATTER_PROMPT='You are a metadata extraction assistant. Read the following markdown document (converted from a PDF) and generate YAML frontmatter for it. Choose fields that suit this specific document — for example a research paper might get title, authors, abstract, date, keywords, doi; a book chapter might get title, book_title, chapter, summary, topics; a technical manual might get title, product, version, category, summary.
+analyze_pdf() {
+  local pdf="$1"
+  local script="${HELPERS_DIR}/analyze_pdf.py"
+  if [[ ! -f "$script" ]]; then
+    echo "Error: helper not found at $script" >&2
+    exit 1
+  fi
+  uv run --script "$script" "$pdf"
+}
 
-Always include at least: title, summary (2-3 sentences), tags (list).
-Add other fields only if they are clearly present or inferable from the content.
+route_profile() {
+  local pdf="$1"
+  local analysis="$2"
 
-Output ONLY the YAML block — starting with --- and ending with --- on its own line.
-No commentary, no explanation, no markdown outside the YAML fences.'
+  local classification equation_density total_pages
+  classification=$(echo "$analysis" | jq -r .classification)
+  equation_density=$(echo "$analysis" | jq -r .equation_density)
+  total_pages=$(echo "$analysis" | jq -r .total_pages)
 
+  local eq_thr="${PDF2MD_ROUTER_EQUATION_THRESHOLD:-5.0}"
+
+  # Equation-heavy → olmOCR-2 (best at LaTeX)
+  if awk -v a="$equation_density" -v b="$eq_thr" 'BEGIN{exit !(a > b)}'; then
+    echo "quality"; return
+  fi
+
+  if [[ "$classification" == "native" ]]; then
+    if (( total_pages < 50 )); then
+      echo "_marker_fast_internal"
+    else
+      echo "_docling_fast_internal"
+    fi
+    return
+  fi
+
+  # Scanned or mixed → Marker (handles both)
+  echo "_marker_scan_internal"
+}
+
+write_router_meta() {
+  local out_dir="$1" requested="$2" dispatched="$3" analysis="$4"
+  jq -n \
+    --arg req "$requested" \
+    --arg disp "$dispatched" \
+    --argjson analysis "$analysis" \
+    '{profile_requested: $req, profile_dispatched: $disp, analysis: $analysis}' \
+    > "$out_dir/_meta.json"
+}
+
+# ---------------------------------------------------------------------------
+# Hybrid (TOOL=hybrid) — olmOCR-2 first pass, Claude on flagged pages
+# ---------------------------------------------------------------------------
+detect_low_confidence_pages() {
+  local olmocr_out="$1"
+
+  # Tunable thresholds — set by the active profile (e.g. hybrid.profile)
+  # via dynamic scope, with built-in defaults if unset.
+  local triggers
+  if [[ ${#CONFIDENCE_TRIGGERS[@]} -gt 0 ]]; then
+    triggers=("${CONFIDENCE_TRIGGERS[@]}")
+  else
+    triggers=("\\[unclear\\]" "\\[illegible\\]" "broken_table")
+  fi
+  local min_chars="${MIN_PAGE_CHARS:-100}"
+  local max_non_ascii="${MAX_NON_ASCII_RATIO:-0.3}"
+
+  shopt -s nullglob
+  for page_file in "$olmocr_out"/page_*.md; do
+    local page_num
+    page_num=$(basename "$page_file" .md | sed 's/^page_0*//')
+    [[ -z "$page_num" ]] && page_num=0
+    local content
+    content=$(cat "$page_file")
+
+    if [[ ${#content} -lt $min_chars ]]; then
+      echo "$page_num"; continue
+    fi
+    local hit=0
+    for trigger in "${triggers[@]}"; do
+      if echo "$content" | grep -qE "$trigger"; then
+        echo "$page_num"; hit=1; break
+      fi
+    done
+    [[ $hit -eq 1 ]] && continue
+
+    # Unicode garbage: high non-ASCII ratio
+    local non_ascii_ratio
+    non_ascii_ratio=$(echo "$content" | python3 -c "
+import sys
+t = sys.stdin.read()
+non_ascii = sum(1 for c in t if ord(c) > 127)
+print(non_ascii / max(len(t), 1))
+" 2>/dev/null || echo "0")
+    if awk -v r="$non_ascii_ratio" -v m="$max_non_ascii" 'BEGIN{exit !(r > m)}'; then
+      echo "$page_num"
+    fi
+  done | sort -un
+  shopt -u nullglob
+}
+
+patch_pages_with_claude() {
+  local pdf="$1" workspace="$2" pages_csv="$3"
+  local script="${HELPERS_DIR}/claude_patch.py"
+  if [[ ! -f "$script" ]]; then
+    echo "Error: helper not found at $script" >&2
+    exit 1
+  fi
+  uv run --script "$script" "$pdf" "$workspace" "$pages_csv"
+}
+
+concat_pages() {
+  local src_dir="$1" target_md="$2"
+  : > "$target_md"
+  shopt -s nullglob
+  local files=("$src_dir"/page_*.md)
+  shopt -u nullglob
+  if (( ${#files[@]} == 0 )); then
+    return
+  fi
+  IFS=$'\n' files=($(printf '%s\n' "${files[@]}" | sort))
+  unset IFS
+  for f in "${files[@]}"; do
+    cat "$f" >> "$target_md"
+    echo -e "\n" >> "$target_md"
+  done
+}
+
+run_hybrid() {
+  local pdf="$1" out="$2"; shift 2
+
+  echo "→ Hybrid pass 1/2: olmOCR-2 over the whole document"
+  run_olmocr "$pdf" "$out" "$@"
+
+  local workspace="$out/${OLMOCR_WORKSPACE_DIR:-_olmocr_workspace}"
+  local flagged
+  flagged=$(detect_low_confidence_pages "$workspace" || true)
+
+  local base
+  base="$(basename "${pdf%.*}")"
+  local final_md="$out/${base}.md"
+
+  if [[ -z "$flagged" ]]; then
+    echo "→ Hybrid: no low-confidence pages flagged."
+    concat_pages "$workspace" "$final_md"
+    jq -n --arg p "hybrid" --argjson n 0 \
+      '{profile: $p, olmocr_pages: $n, claude_fallback_pages: [], fallback_cost_estimate_usd: 0}' \
+      > "$out/_meta.json"
+    return
+  fi
+
+  local count
+  count=$(echo "$flagged" | wc -l | tr -d ' ')
+  # Profile-set FALLBACK_MAX_PAGES wins; PDF2MD_FALLBACK_MAX_PAGES is the
+  # global override, falls back to 20.
+  local max="${FALLBACK_MAX_PAGES:-${PDF2MD_FALLBACK_MAX_PAGES:-20}}"
+  if (( count > max )); then
+    echo "→ Hybrid: $count pages flagged for fallback, capping at $max" >&2
+    flagged=$(echo "$flagged" | head -n "$max")
+    count="$max"
+  fi
+
+  local pages_csv
+  pages_csv=$(echo "$flagged" | paste -sd, -)
+  echo "→ Hybrid pass 2/2: Claude on pages $pages_csv"
+  local patch_result
+  patch_result=$(patch_pages_with_claude "$pdf" "$workspace" "$pages_csv")
+  echo "$patch_result"
+
+  concat_pages "$workspace" "$final_md"
+
+  # Rough cost estimate: ~$0.01/page for Sonnet-class image input + short output.
+  local cost
+  cost=$(awk -v n="$count" 'BEGIN{printf "%.3f", n*0.01}')
+  jq -n \
+    --arg p "hybrid" \
+    --argjson olmocr_pages "$(ls "$workspace"/page_*.md 2>/dev/null | wc -l | tr -d ' ')" \
+    --argjson pages "[$pages_csv]" \
+    --argjson cost "$cost" \
+    '{profile: $p, olmocr_pages: $olmocr_pages, claude_fallback_pages: $pages, fallback_cost_estimate_usd: $cost}' \
+    > "$out/_meta.json"
+}
+
+# ---------------------------------------------------------------------------
+# YAML frontmatter — delegated to helpers/generate_frontmatter.py.
+# That helper implements the locked schema (title/summary/tags required;
+# authors/document_type/topics/date optional), the three backend modes
+# (omlx | claude | omlx_with_claude_fallback), and validates the YAML
+# before prepending. We just gate it and pass the file path through.
+# ---------------------------------------------------------------------------
 add_frontmatter() {
   local md_file="$1"
   [[ "${PDF2MD_FRONTMATTER:-false}" == "true" ]] || return 0
   [[ -f "$md_file" ]] || return 0
 
-  # Skip if file already has frontmatter
-  if head -1 "$md_file" | grep -q '^---$'; then
+  if [[ "${PDF2MD_FRONTMATTER_SKIP_EXISTING:-true}" == "true" ]] && \
+     head -1 "$md_file" | grep -q '^---$'; then
     echo "→ Frontmatter already present, skipping."
     return 0
   fi
 
-  # Read first ~4000 chars to keep the prompt manageable
-  local content
-  content="$(head -c 4000 "$md_file")"
-
-  local yaml=""
-  local ollama_url="${PDF2MD_OLLAMA_URL:-http://localhost:11434}"
-  local fm_model="${PDF2MD_FRONTMATTER_MODEL:-${PDF2MD_OLLAMA_MODEL:-qwen2.5vl:7b}}"
-
-  # Try Ollama first
-  if curl -sf "${ollama_url}/api/tags" &>/dev/null; then
-    echo "→ Generating frontmatter via Ollama (${fm_model})..."
-    local payload
-    payload=$(jq -n \
-      --arg model "$fm_model" \
-      --arg prompt "${FRONTMATTER_PROMPT}
-
-DOCUMENT:
-${content}" \
-      '{model: $model, prompt: $prompt, stream: false}')
-
-    local response
-    response=$(curl -sf "${ollama_url}/api/generate" \
-      -H "Content-Type: application/json" \
-      -d "$payload" 2>/dev/null) || true
-
-    if [[ -n "$response" ]]; then
-      yaml=$(echo "$response" | jq -r '.response // empty' 2>/dev/null)
-    fi
-
-  # Fall back to Claude if Ollama isn't available
-  elif [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
-    local claude_model="${PDF2MD_CLAUDE_MODEL:-claude-sonnet-4-6}"
-    echo "→ Generating frontmatter via Claude (${claude_model})..."
-    local response
-    response=$(curl -sf "https://api.anthropic.com/v1/messages" \
-      -H "Content-Type: application/json" \
-      -H "x-api-key: ${ANTHROPIC_API_KEY}" \
-      -H "anthropic-version: 2023-06-01" \
-      -d "$(jq -n \
-        --arg model "$claude_model" \
-        --arg system "$FRONTMATTER_PROMPT" \
-        --arg content "DOCUMENT:
-${content}" \
-        '{model: $model, max_tokens: 1024, system: $system,
-          messages: [{role: "user", content: $content}]}')" 2>/dev/null) || true
-
-    if [[ -n "$response" ]]; then
-      yaml=$(echo "$response" | jq -r '.content[0].text // empty' 2>/dev/null)
-    fi
-  else
-    echo "→ Skipping frontmatter (no Ollama or Claude API available)."
+  local script="${HELPERS_DIR}/generate_frontmatter.py"
+  if [[ ! -f "$script" ]]; then
+    echo "→ Skipping frontmatter (helper not found at $script)" >&2
     return 0
   fi
 
-  # Validate we got something that looks like YAML frontmatter
-  if [[ -n "$yaml" ]] && echo "$yaml" | grep -q '^---'; then
-    # Strip everything outside the --- fences
-    yaml=$(echo "$yaml" | sed -n '/^---$/,/^---$/p')
-    if [[ -n "$yaml" ]]; then
-      echo "→ Prepending YAML frontmatter."
-      local tmp
-      tmp="$(mktemp "${md_file}.XXXXXX")"
-      { echo "$yaml"; echo ""; cat "$md_file"; } > "$tmp"
-      mv "$tmp" "$md_file"
-    fi
-  else
-    echo "→ Warning: LLM did not return valid frontmatter, skipping."
-  fi
+  # Wire env vars through. The helper reads PDF2MD_FRONTMATTER_BACKEND,
+  # _SERVER, _MODEL, _FALLBACK_MODEL and ANTHROPIC_API_KEY. Defaults are
+  # set in the helper itself; we just export what the user configured.
+  uv run --script "$script" "$md_file" || true
 }
 
-# Find .md files in an output directory and add frontmatter to each
 add_frontmatter_to_output() {
   local out_dir="$1"
   while IFS= read -r -d '' md; do
+    # Skip per-page olmocr leftovers; we only want the final concatenated docs.
+    case "$(basename "$md")" in
+      page_*.md) continue ;;
+    esac
     add_frontmatter "$md"
-  done < <(find "$out_dir" -name '*.md' -print0)
-  done
+  done < <(find "$out_dir" -name '*.md' -not -path '*/_olmocr_workspace/*' -print0)
 }
 
+# ---------------------------------------------------------------------------
+# Main per-profile dispatcher
 # ---------------------------------------------------------------------------
 run_profile() {
   local profile="$1" input="$2"
@@ -197,9 +398,13 @@ run_profile() {
   local out; out="$(output_path_for "$profile" "$input")"
   mkdir -p "$out"
 
-  # Defaults — profile may override
+  # Defaults — profile may override. Keep these local so values from one
+  # profile don't leak into the next invocation in the same shell.
   local TOOL="" DESCRIPTION=""
-  local MARKER_ARGS=() DOCLING_ARGS=()
+  local MARKER_ARGS=() DOCLING_ARGS=() OLMOCR_ARGS=() OLMOCR_EXTRA_ARGS=() PYMUPDF_ARGS=()
+  local PRIMARY="" FALLBACK="" ANTHROPIC_MODEL=""
+  local OLMOCR_MODEL="" OLMOCR_SERVER="" OLMOCR_WORKSPACE_DIR=""
+  local CONFIDENCE_TRIGGERS=() MIN_PAGE_CHARS="" MAX_NON_ASCII_RATIO="" FALLBACK_MAX_PAGES=""
   # shellcheck disable=SC1090
   source "$f"
 
@@ -223,8 +428,47 @@ run_profile() {
       echo "==> Running Docling..."
       run_docling "$input" "${out}/docling" "${DOCLING_ARGS[@]}"
       ;;
+    pymupdf)
+      run_pymupdf "$input" "$out"
+      ;;
+    olmocr)
+      # Guard the empty-array spread for bash 3.2 (macOS) under `set -u`.
+      run_olmocr "$input" "$out" "${OLMOCR_ARGS[@]}" ${OLMOCR_EXTRA_ARGS[@]+"${OLMOCR_EXTRA_ARGS[@]}"}
+      ;;
+    hybrid)
+      run_hybrid "$input" "$out" "${OLMOCR_ARGS[@]}" ${OLMOCR_EXTRA_ARGS[@]+"${OLMOCR_EXTRA_ARGS[@]}"}
+      ;;
+    router)
+      echo "→ Analyzing PDF for routing..."
+      local analysis
+      analysis=$(analyze_pdf "$input")
+      echo "$analysis" | jq .
+      local target
+      target=$(route_profile "$input" "$analysis")
+      echo "→ Router dispatched to: $target"
+      echo ""
+      write_router_meta "$out" "$profile" "$target" "$analysis"
+      # Recurse into the chosen profile, but keep the output in this
+      # profile's directory (so user finds results where they expect).
+      local target_f="${PROFILE_DIR}/${target}.profile"
+      [[ -f "$target_f" ]] || { echo "Router error: target profile $target not installed" >&2; exit 1; }
+      local TOOL2="" DESCRIPTION2=""
+      local MARKER_ARGS=() DOCLING_ARGS=() OLMOCR_ARGS=() OLMOCR_EXTRA_ARGS=() PYMUPDF_ARGS=()
+      # shellcheck disable=SC1090
+      source "$target_f"
+      TOOL2="$TOOL"
+      case "$TOOL2" in
+        marker)  run_marker  "$input" "$out" "${MARKER_ARGS[@]}" ;;
+        docling) run_docling "$input" "$out" "${DOCLING_ARGS[@]}" ;;
+        pymupdf) run_pymupdf "$input" "$out" ;;
+        olmocr)  run_olmocr  "$input" "$out" "${OLMOCR_ARGS[@]}" ${OLMOCR_EXTRA_ARGS[@]+"${OLMOCR_EXTRA_ARGS[@]}"} ;;
+        *)
+          echo "Router target $target has unsupported TOOL=$TOOL2" >&2; exit 1 ;;
+      esac
+      ;;
     *)
-      echo "Profile $profile has unknown TOOL='$TOOL' (must be marker|docling|both)" >&2
+      echo "Profile $profile has unknown TOOL='$TOOL'" >&2
+      echo "Valid: marker, docling, both, pymupdf, router, olmocr, hybrid" >&2
       exit 1 ;;
   esac
 
@@ -243,6 +487,9 @@ case "${1:-}" in
     case "${2:-}" in
       marker)  marker_single --help ;;
       docling) docling --help       ;;
+      olmocr)  olmocr --help        ;;
+      pymupdf) echo "fast profile uses helpers/pymupdf_convert.py — no flags."
+               echo "Source: ${HELPERS_DIR}/pymupdf_convert.py" ;;
       *)       usage                ;;
     esac ;;
   list)

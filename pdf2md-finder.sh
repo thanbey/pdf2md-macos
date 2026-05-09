@@ -22,11 +22,12 @@ if [[ -f "${CONFIG_DIR}/config.sh" ]]; then
 fi
 OUTPUT_DIR="${PDF2MD_OUTPUT_DIR:-${HOME}/Documents/Pipelines/pdf2md-output}"
 
-# Build comma-separated profile list for AppleScript
+# Build comma-separated profile list for AppleScript (skip internal `_*` profiles)
 profile_list=""
 for f in "${PROFILE_DIR}"/*.profile; do
   [[ -f "$f" ]] || continue
   name="$(basename "$f" .profile)"
+  [[ "$name" == _* ]] && continue
   if [[ -z "$profile_list" ]]; then
     profile_list="\"$name\""
   else
@@ -44,7 +45,7 @@ profile=$(osascript <<EOF
 set profileList to {$profile_list}
 set chosen to choose from list profileList ¬
   with prompt "Convert with which pdf2md profile?" ¬
-  default items {"marker-book"}
+  default items {"auto"}
 if chosen is false then return ""
 return item 1 of chosen
 EOF
